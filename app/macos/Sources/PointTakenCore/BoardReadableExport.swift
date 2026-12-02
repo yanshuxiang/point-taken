@@ -15,22 +15,15 @@ public enum BoardReadableExport {
         let images = pages.flatMap(\.images)
         guard let evidence else { return BoardExport.text(transcript: transcript, images: images, terminal: terminal) }
         let count = Set(pages.flatMap(\.marks).map(\.number)).count
-        let imageReference = terminal ? "图号对应下方本地图片路径" : "图号对应附件顺序"
-        var sections = ["# 界面反馈\n\n\(images.count) 张截图 · \(count) 个标记\n\n\(imageReference)，标记号对应图中编号。时间与语音参考只是线索，可能跨页，请结合全文判断；页面名称取自窗口标题。"]
+        var sections = ["# 界面反馈（\(images.count) 图 · \(count) 标记）"]
         let segments = evidence.speech.filter { $0.start.isFinite && $0.end.isFinite && $0.start >= 0 && $0.end > $0.start }
             .sorted { $0.start < $1.start }
 
         if !transcript.isEmpty {
-            // Only substitute timestamped paragraphs if they cover the exact supplied transcript.
-            // Edited or incomplete text must never be silently replaced with recognizer output.
-            let joined = segments.map(\.text)
-            let timed = !segments.isEmpty && (transcript == joined.joined() || transcript == joined.joined(separator: " "))
-            let body = timed ? segments.map { "**\(span($0.start, $0.end))**　\($0.text)" }.joined(separator: "\n\n") : transcript
-            sections.append("## 完整转写\n\n" + body)
+            let body = segments.isEmpty ? transcript : segments.map(\.text).joined(separator: "\n")
+            sections.append("## 完整转写\n\n" + (transcript == segments.map(\.text).joined() || transcript == segments.map(\.text).joined(separator: " ") ? body : transcript))
         }
-        if !pages.isEmpty { sections.append("## 按图查看") }
         var imageIndex = 1
-        let linked = Set(pages.flatMap(\.contextIDs))
         for page in pages {
             let names = page.images.indices.map { "图\(imageIndex + $0)" }
             let name = names.isEmpty ? "未附图片" : names.joined(separator: "、")
@@ -38,42 +31,35 @@ public enum BoardReadableExport {
             let contexts = unique(visits.map { context($0) })
             let caption = contexts.isEmpty ? "" : " · " + inline(contexts.joined(separator: " / "))
             var lines = ["### \(name)\(caption)"]
-            let times = unique(visits.map { range($0.start, $0.end) })
-            if !times.isEmpty { lines += ["", "页面停留：" + times.joined(separator: "；")] }
             if terminal {
                 lines += [""] + zip(names, page.images).map { "\($0)：\($1.path)" }
             }
             if !page.marks.isEmpty {
-                // a written note is what the user meant; what was said around the mark is a time-based reference
-                let noted = page.marks.contains { $0.writtenNote != nil }
+                let pageApp = contexts.count == 1 ? visits.first?.app : nil
+                let pageWindow = contexts.count == 1 ? visits.first?.title : nil
+                let hasTarget = page.marks.contains { !($0.target?.summary(omittingApp: pageApp, omittingWindow: pageWindow) ?? "").isEmpty }
                 let around = evidence.said(about: page.marks, onPage: page.contextIDs)
-                lines += ["", noted ? "| 标记 | 时间 | 说明 / 语音参考 |" : "| 标记 | 时间 | 语音参考 |", "| --- | --- | --- |"]
+                if hasTarget {
+                    lines += ["", "| 标记 | 界面元素 | 说明 / 语音 |", "| --- | --- | --- |"]
+                } else {
+                    lines += ["", "| 标记 | 说明 / 语音 |", "| --- | --- |"]
+                }
                 for mark in page.marks {
-                    let time: String
-                    if let start = mark.start, let end = mark.end { time = range(start, end) }
-                    else { time = mark.isAdded ? "补画" : "未记录" }
                     let quote = quotes(around[mark.number] ?? [])
                     let said: String
-                    if let note = mark.writtenNote { said = "说明：" + note + (quote.map { "（这时说的：\($0)）" } ?? "") }
+                    if let note = mark.writtenNote { said = note + (quote.map { "（\($0)）" } ?? "") }
                     else { said = quote ?? "—" }
-                    lines.append("| 标记 \(mark.number) | \(time) | \(cell(said)) |")
-                }
-                if page.marks.contains(where: { $0.isAdded && ($0.start == nil || $0.end == nil) }) {
-                    lines += ["", "*“补画”表示录音结束后在检查窗口补上的标记，没有录音时间，以说明为准。*"]
-                }
-                if page.marks.contains(where: { !$0.isAdded && ($0.start == nil || $0.end == nil) }) {
-                    lines += ["", "*“未记录”表示旧版标记，没有录音时间。*"]
+                    if hasTarget {
+                        let element = mark.target?.summary(omittingApp: pageApp, omittingWindow: pageWindow) ?? ""
+                        lines.append("| \(mark.number) | \(element.isEmpty ? "—" : cell(element)) | \(cell(said)) |")
+                    } else {
+                        lines.append("| \(mark.number) | \(cell(said)) |")
+                    }
                 }
             } else { lines += ["", "手动保留的截图，没有标记。"] }
             sections.append(lines.joined(separator: "\n"))
             imageIndex += page.images.count
         }
-        let unlinked = evidence.visits.filter { !linked.contains($0.pageID) }
-        if !unlinked.isEmpty {
-            let lines = unlinked.map { "- \(range($0.start, $0.end)) · \(inline(context($0)))" }
-            sections.append("## 其他页面停留（无截图）\n\n" + lines.joined(separator: "\n"))
-        }
-        sections.append("*时间默认对应原始录音，暂停不计入；标注“会话”的时间没有完整音频定位。表中语音按时间归到标记：画的时候说的、紧挨着画说的，以及停顿很短的接着说的话；一句只归一个标记，离哪个标记都远的话只在全文里。“—”表示这段时间没有说话。*")
         return sections.joined(separator: "\n\n")
     }
 

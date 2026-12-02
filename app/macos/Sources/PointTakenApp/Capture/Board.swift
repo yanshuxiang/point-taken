@@ -70,6 +70,18 @@ final class BoardSession {
     private var strokeFrame: BoardScreenFeed.Frame?
     private var penDisplay: CGRect?
     private var nextMarkNumber = 1
+    private var sessionToken = 0
+    private var uiGeneration = 0
+    private static let uiCaptureKey = "board.uiCaptureEnabled"
+    private var uiCaptureEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: Self.uiCaptureKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: Self.uiCaptureKey) }
+    }
+    private var hoverCandidates: [BoardAccessibility.HoverCandidate] = []
+    private var hoverIndex = 0
+    private var lockedHover: BoardAccessibility.HoverCandidate?
+    private var lastHoverQueryAt = 0.0
+    private var lastHoverPoint = CGPoint.zero
     private var lastMetadataTick = 0.0
     private var moment: BoardMoment {
         BoardMoment(elapsed: clock.elapsed(at: ProcessInfo.processInfo.systemUptime), audio: speech.audioSeconds)
@@ -128,7 +140,8 @@ final class BoardSession {
     /// back to normal operation; the hold-to-draw key on each that has one), undo; pause; 完成.
     private func configureControls() {
         capsule.setControls(Self.capsuleControls(
-            tool: selectedTool, paused: paused,
+            tool: selectedTool, paused: paused, uiEnabled: uiCaptureEnabled,
+            toggleUI: { [weak self] in self?.toggleUICapture() },
             use: { [weak self] tool in
                 guard let self else { return }
                 self.holdKeys.release()
@@ -136,6 +149,19 @@ final class BoardSession {
             },
             undo: { [weak self] in self?.undo() }, pause: { [weak self] in self?.togglePause() },
             save: { [weak self] in self?.nextPage() }, finish: { [weak self] in self?.finish() }))
+    }
+
+    private func toggleUICapture() {
+        uiCaptureEnabled.toggle()
+        uiGeneration += 1
+        if !uiCaptureEnabled {
+            hoverCandidates = []
+            hoverIndex = 0
+            lockedHover = nil
+            panels.forEach { $0.ink.setHover(nil, label: nil) }
+        }
+        configureControls()
+        capsule.toast(uiCaptureEnabled ? "✓ 已开启 UI 元素识别" : "○ 已关闭 UI 元素识别")
     }
     /// A tool turned on by clicking: a short tip under the capsule that it can be drawn with its key held, for next
     /// time. Shown the first few times per tool, then left out.
@@ -150,7 +176,8 @@ final class BoardSession {
     }
     static let keyTipTimes = 5
 
-    static func capsuleControls(tool selected: InkTool?, paused: Bool, use: @escaping (InkTool) -> Void,
+    static func capsuleControls(tool selected: InkTool?, paused: Bool, uiEnabled: Bool = true,
+                                toggleUI: (() -> Void)? = nil, use: @escaping (InkTool) -> Void,
                                 undo: @escaping () -> Void, pause: @escaping () -> Void, save: @escaping () -> Void,
                                 finish: @escaping () -> Void) -> [BoardCapsule.Control] {
         func shape(_ tool: InkTool, _ symbol: String, _ name: String) -> BoardCapsule.Control {
@@ -161,6 +188,9 @@ final class BoardSession {
             }
         }
         return [
+            .init(title: "UI", kind: .text, on: uiEnabled,
+                  tip: uiEnabled ? "UI 元素识别：已开启（点一下关闭）" : "UI 元素识别：已关闭（点一下开启）",
+                  run: { toggleUI?() }),
             shape(.free, "scribble", "自由画"),
             shape(.box, "rectangle", "矩形"),
             shape(.ellipse, "circle", "圆圈"),
@@ -209,6 +239,10 @@ final class BoardSession {
         if let review { review.show(); return }
         if finalizing { openReview(); return }
         guard !active, !finalizing, runner == nil, review == nil else { return }
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        sessionToken += 1
+        BoardAccessibility.resetSession()
+        if uiCaptureEnabled { BoardAccessibility.prewarm(pid: frontPID) }
         active = true
         paused = false
         busy = false
@@ -256,6 +290,7 @@ final class BoardSession {
                 guard let self else { return }
                 self.strokeStart = self.moment
                 self.strokeFrame = self.screenFeed.current
+                self.lockedHover = self.hoverCandidates.indices.contains(self.hoverIndex) ? self.hoverCandidates[self.hoverIndex] : nil
             }
             panel.ink.onStrokeCompleted = { [weak self] in self?.strokeCompleted(panel) }
             panel.orderFrontRegardless()
@@ -377,6 +412,53 @@ final class BoardSession {
         syncPen()
         let m = NSEvent.mouseLocation
         for p in panels { p.ink.moveHalo(screen: m, in: p.frame, show: penOn && p.frame.contains(m)) }
+        updateHover(at: m)
+    }
+
+    private func updateHover(at mouse: NSPoint) {
+        guard uiCaptureEnabled, penOn, !panels.contains(where: { $0.ink.drawing }),
+              let panel = panels.first(where: { $0.displayBounds == penDisplay && $0.frame.contains(mouse) }) else {
+            if !hoverCandidates.isEmpty {
+                hoverCandidates = []
+                hoverIndex = 0
+                panels.forEach { $0.ink.setHover(nil, label: nil) }
+            }
+            return
+        }
+        let qx = panel.displayBounds.minX + (mouse.x - panel.frame.minX)
+        let qy = panel.displayBounds.minY + (panel.frame.maxY - mouse.y)
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastHoverQueryAt >= 0.10, hypot(qx - lastHoverPoint.x, qy - lastHoverPoint.y) >= 6 else { return }
+        lastHoverQueryAt = now
+        lastHoverPoint = CGPoint(x: qx, y: qy)
+        let token = sessionToken
+        let gen = uiGeneration
+        BoardAccessibility.hoverChain(at: lastHoverPoint, in: panel.displayBounds) { [weak self, weak panel] candidates in
+            guard let self, self.active, self.uiCaptureEnabled, self.penOn,
+                  token == self.sessionToken, gen == self.uiGeneration,
+                  let panel, !panel.ink.drawing else { return }
+            self.hoverCandidates = candidates
+            // Default to the first non-generic element when available, else innermost.
+            if let preferred = candidates.firstIndex(where: {
+                !["AXScrollArea", "AXWebArea", "AXGroup"].contains($0.target.role ?? "") || $0.target.title != nil
+            }) {
+                self.hoverIndex = preferred
+            } else {
+                self.hoverIndex = 0
+            }
+            self.renderHover(on: panel)
+        }
+    }
+
+    private func renderHover(on panel: BoardInkPanel) {
+        guard hoverCandidates.indices.contains(hoverIndex) else {
+            panel.ink.setHover(nil, label: nil)
+            return
+        }
+        let c = hoverCandidates[hoverIndex]
+        let b = panel.displayBounds
+        let local = CGRect(x: c.frame.minX - b.minX, y: c.frame.minY - b.minY, width: c.frame.width, height: c.frame.height)
+        panel.ink.setHover(local, label: c.shortLabel)
     }
 
     /// Only the capsule changes tools. Keyboard modifiers always belong to the application under it.
@@ -448,9 +530,63 @@ final class BoardSession {
         defer { strokeStart = nil; strokeFrame = nil; if !holdKeys.holding { selectTool(nil) } }
         guard active, !paused, let frame = strokeFrame ?? screenFeed.current, frame.bounds == panel.displayBounds,
               let stroke = panel.ink.normalizedStrokes.last else { return }
-        let evidence = BoardMarkEvidence(number: nextMarkNumber, start: strokeStart ?? moment, end: moment)
+        let markNumber = nextMarkNumber
         nextMarkNumber += 1
+        let locked = lockedHover
+        lockedHover = nil
+        let evidence = BoardMarkEvidence(number: markNumber, start: strokeStart ?? moment, end: moment)
         place(stroke, evidence: evidence, frame: frame, panel: panel)
+        guard uiCaptureEnabled else { return }
+        let token = sessionToken
+        // If user explicitly picked a layer or drew a small mark over a hovered target, lock onto it directly.
+        let pts = stroke.filter { $0.count == 2 }
+        let xs = pts.map { $0[0] }, ys = pts.map { $0[1] }
+        let spanW = ((xs.max() ?? 0) - (xs.min() ?? 0)) * panel.displayBounds.width
+        let spanH = ((ys.max() ?? 0) - (ys.min() ?? 0)) * panel.displayBounds.height
+        if let locked, (spanW < 48 && spanH < 48) || hoverIndex > 0 {
+            attachTarget(locked.target, toMark: markNumber, session: token)
+            showTargetFeedback(locked.target, rects: [locked.frame], on: panel, session: token)
+        } else {
+            BoardAccessibility.capture(for: stroke, in: panel.displayBounds) { [weak self, weak panel] target, rects in
+                guard let self, let target else { return }
+                self.attachTarget(target, toMark: markNumber, session: token)
+                self.showTargetFeedback(target, rects: rects, on: panel, session: token)
+            }
+        }
+    }
+
+    private func showTargetFeedback(_ target: BoardMarkTarget, rects: [CGRect], on panel: BoardInkPanel?, session: Int) {
+        guard active, session == sessionToken else { return }
+        if !rects.isEmpty, let panel {
+            let bounds = panel.displayBounds
+            let local = rects.map {
+                CGRect(x: $0.minX - bounds.minX, y: $0.minY - bounds.minY, width: $0.width, height: $0.height)
+            }
+            panel.ink.flashTargetRects(local)
+        }
+        let label = target.summary(omittingApp: target.app, omittingWindow: target.window)
+        let isContainer = (target.items?.isEmpty ?? true)
+            && ["AXScrollArea", "AXWebArea", "AXGroup", "AXWindow"].contains(target.role ?? "")
+            && target.title == nil && target.identifier == nil && target.value == nil
+        if isContainer || label.isEmpty {
+            capsule.toast("○ 未命中具体控件（仅截图）")
+        } else {
+            let short = label.count > 44 ? String(label.prefix(44)) + "…" : label
+            capsule.toast("✓ \(short)")
+        }
+    }
+
+    private func attachTarget(_ target: BoardMarkTarget, toMark number: Int, session: Int) {
+        guard active, session == sessionToken else { return }
+        var changed = false
+        for i in pages.indices {
+            if let j = pages[i].markEvidence.firstIndex(where: { $0.number == number }) {
+                pages[i].markEvidence[j].target = target
+                changed = true
+            }
+        }
+        if liveScroll?.setTarget(target, forMark: number) == true { changed = true }
+        if changed { writeNotes() }
     }
 
     /// Whether two pictures show the same page: what moves on its own there (a carousel, a video) is left out.
@@ -1144,6 +1280,10 @@ final class BoardInkView: NSView {
     private let halo = CAShapeLayer()
     private let edge = CALayer()
     private let flashLayer = CALayer()
+    private let axHighlightLayer = CAShapeLayer()
+    private let hoverLayer = CAShapeLayer()
+    private let hoverLabelLayer = CATextLayer()
+    private var lastHoverRect: CGRect?
 
     var hasInk: Bool { !strokes.isEmpty }
     var drawing: Bool { live != nil }
@@ -1178,6 +1318,117 @@ final class BoardInkView: NSView {
         flashLayer.backgroundColor = NSColor.white.cgColor
         flashLayer.opacity = 0
         layer?.addSublayer(flashLayer)
+
+        axHighlightLayer.fillColor = NSColor.systemTeal.withAlphaComponent(0.08).cgColor
+        axHighlightLayer.strokeColor = NSColor.systemTeal.withAlphaComponent(0.9).cgColor
+        axHighlightLayer.lineWidth = 1.5
+        axHighlightLayer.lineDashPattern = [4, 3]
+        axHighlightLayer.opacity = 0
+        layer?.addSublayer(axHighlightLayer)
+
+        hoverLayer.fillColor = NSColor.systemTeal.withAlphaComponent(0.10).cgColor
+        hoverLayer.strokeColor = NSColor.systemTeal.cgColor
+        hoverLayer.lineWidth = 1.75
+        hoverLayer.lineDashPattern = [5, 3]
+        hoverLayer.opacity = 0
+        layer?.addSublayer(hoverLayer)
+
+        hoverLabelLayer.fontSize = 11
+        hoverLabelLayer.foregroundColor = NSColor.white.cgColor
+        hoverLabelLayer.backgroundColor = NSColor.black.withAlphaComponent(0.78).cgColor
+        hoverLabelLayer.cornerRadius = 4
+        hoverLabelLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+        hoverLabelLayer.truncationMode = .end
+        hoverLabelLayer.opacity = 0
+        layer?.addSublayer(hoverLabelLayer)
+    }
+
+    func setHover(_ localRect: CGRect?, label: String?) {
+        guard let localRect else {
+            guard lastHoverRect != nil else { return }
+            lastHoverRect = nil
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.15)
+            hoverLayer.opacity = 0
+            hoverLabelLayer.opacity = 0
+            CATransaction.commit()
+            return
+        }
+
+        let isNewTarget = lastHoverRect.map {
+            abs($0.minX - localRect.minX) > 2 || abs($0.minY - localRect.minY) > 2
+                || abs($0.width - localRect.width) > 2 || abs($0.height - localRect.height) > 2
+        } ?? true
+        lastHoverRect = localRect
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        hoverLayer.frame = localRect
+        hoverLayer.path = CGPath(roundedRect: hoverLayer.bounds.insetBy(dx: 0.5, dy: 0.5), cornerWidth: 4, cornerHeight: 4, transform: nil)
+        if let label, !label.isEmpty {
+            let text = " \(label) "
+            let attr: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11, weight: .medium)]
+            let w = min(360, ceil((text as NSString).size(withAttributes: attr).width) + 6)
+            let h: CGFloat = 18
+            let y = localRect.minY >= h + 4 ? localRect.minY - h - 2 : localRect.minY + 2
+            let x = max(4, min(bounds.width - w - 4, localRect.minX))
+            hoverLabelLayer.string = text
+            hoverLabelLayer.frame = CGRect(x: x, y: y, width: w, height: h)
+        }
+        CATransaction.commit()
+
+        guard isNewTarget else { return }
+
+        hoverLayer.removeAllAnimations()
+        hoverLabelLayer.removeAllAnimations()
+
+        // Slight "duang" pop around the center of the control
+        let scale = CAKeyframeAnimation(keyPath: "transform.scale")
+        scale.values = [0.96, 1.018, 0.995, 1.0]
+        scale.keyTimes = [0.0, 0.45, 0.78, 1.0]
+        scale.duration = 0.24
+        scale.timingFunctions = [
+            CAMediaTimingFunction(name: .easeOut),
+            CAMediaTimingFunction(name: .easeInEaseOut),
+            CAMediaTimingFunction(name: .easeOut),
+        ]
+        hoverLayer.add(scale, forKey: "hoverPop")
+
+        // Bright flash on entry, then soften to resting opacity
+        let fade = CAKeyframeAnimation(keyPath: "opacity")
+        fade.values = [0.0, 1.0, 0.55]
+        fade.keyTimes = [0.0, 0.22, 1.0]
+        fade.duration = 0.55
+        hoverLayer.opacity = 0.55
+        hoverLayer.add(fade, forKey: "hoverFade")
+
+        if let label, !label.isEmpty {
+            let labelFade = CABasicAnimation(keyPath: "opacity")
+            labelFade.fromValue = 0.0
+            labelFade.toValue = 0.95
+            labelFade.duration = 0.14
+            hoverLabelLayer.opacity = 0.95
+            hoverLabelLayer.add(labelFade, forKey: "labelFade")
+        } else {
+            hoverLabelLayer.opacity = 0
+        }
+    }
+
+    func flashTargetRects(_ localRects: [CGRect]) {
+        guard !localRects.isEmpty else { return }
+        let path = CGMutablePath()
+        for r in localRects {
+            path.addRoundedRect(in: r.insetBy(dx: 1, dy: 1), cornerWidth: 4, cornerHeight: 4)
+        }
+        axHighlightLayer.removeAllAnimations()
+        axHighlightLayer.path = path
+        let anim = CAKeyframeAnimation(keyPath: "opacity")
+        anim.values = [1.0, 1.0, 0.0]
+        anim.keyTimes = [0.0, 0.55, 1.0]
+        anim.duration = 0.85
+        anim.isRemovedOnCompletion = true
+        axHighlightLayer.opacity = 0
+        axHighlightLayer.add(anim, forKey: "axFlash")
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -1226,6 +1477,7 @@ final class BoardInkView: NSView {
     override func mouseDown(with e: NSEvent) { if acceptsInk { begin(at: convert(e.locationInWindow, from: nil)) } }
 
     func begin(at p: CGPoint) {
+        setHover(nil, label: nil)
         onStrokeBegan?()
         stroke = InkStroke(at: p, tool: tool)
         let l = CAShapeLayer()
@@ -1766,7 +2018,7 @@ final class BoardCapsule {
             case .text, .primary:
                 // a real selector: with nil, Swift picks NSButton's own init(title:target:action:) (a system push button)
                 let pill = BoardPillButton(title: item.title, target: self, action: #selector(controlTapped(_:)))
-                pill.restyle(primary: item.kind == .primary)
+                pill.restyle(primary: item.kind == .primary, active: item.kind == .text && item.on)
                 button = pill
             }
             button.target = self
@@ -2397,15 +2649,27 @@ final class BoardPillButton: NSButton {
     private var heightConstraint: NSLayoutConstraint?
     private var widthConstraint: NSLayoutConstraint?
     /// The capsule row's text buttons: as tall as the round icons; 完成 (primary) white with dark words.
-    func restyle(primary: Bool) {
+    func restyle(primary: Bool, active: Bool = false) {
+        let fg: NSColor
+        let bg: NSColor
+        if primary {
+            fg = NSColor(white: 0.08, alpha: 1)
+            bg = NSColor(white: 1, alpha: 0.96)
+        } else if active {
+            fg = BoardColor.text
+            bg = NSColor.systemTeal.withAlphaComponent(0.38)
+        } else {
+            fg = BoardColor.secondary
+            bg = NSColor(white: 1, alpha: 0.10)
+        }
         let text = NSAttributedString(string: title, attributes: [
             .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-            .foregroundColor: primary ? NSColor(white: 0.08, alpha: 1) : BoardColor.text])
+            .foregroundColor: fg])
         attributedTitle = text
-        layer?.backgroundColor = (primary ? NSColor(white: 1, alpha: 0.96) : NSColor(white: 1, alpha: 0.14)).cgColor
+        layer?.backgroundColor = bg.cgColor
         layer?.cornerRadius = BoardRoundButton.size / 2
         heightConstraint?.constant = BoardRoundButton.size
-        widthConstraint?.constant = (text.size().width + 28).rounded()
+        widthConstraint?.constant = (text.size().width + 24).rounded()
     }
 }
 
@@ -2475,6 +2739,7 @@ final class BoardSpeech {
     // Rebuilt for every recording and after every input change (see resetEngine): a reused engine keeps the
     // format of the microphone it first opened, so installTap/start() fail once AirPods or another mic take over.
     private var engine = AVAudioEngine()
+    private let engineTearDownQueue = DispatchQueue(label: "pointtaken.board.audio.teardown", qos: .utility)
     private var engineObserver: NSObjectProtocol?
     private var pendingInputChange: DispatchWorkItem?
     private var tapBuffers = 0 // guarded by lock; buffers the microphone delivered since the input was (re)connected
@@ -2663,15 +2928,21 @@ final class BoardSpeech {
     private static let noMicrophone = "没找到可用的麦克风，请在「系统设置 › 声音 › 输入」里选一个"
 
     /// Drop the current engine and make a new one that reads whatever microphone the system uses now.
+    /// The old engine is stopped and released on a background queue so CoreAudio HAL waits never freeze the UI.
     private func resetEngine() {
         pendingInputChange?.cancel(); pendingInputChange = nil
         if let engineObserver { NotificationCenter.default.removeObserver(engineObserver) }
         engineObserver = nil
-        engine.stop()
-        if tapInstalled { engine.inputNode.removeTap(onBus: 0); tapInstalled = false }
-        engine.reset()
+        let oldEngine = engine
+        let hadTap = tapInstalled
+        tapInstalled = false
         let fresh = AVAudioEngine()
         engine = fresh
+        engineTearDownQueue.async {
+            oldEngine.stop()
+            if hadTap { oldEngine.inputNode.removeTap(onBus: 0) }
+            oldEngine.reset()
+        }
         // The engine stops itself when the input device or its format changes (AirPods connecting, a mic
         // plugged in, the default input switched in System Settings). Reconnect rather than record silence.
         engineObserver = NotificationCenter.default.addObserver(

@@ -142,6 +142,13 @@ final class BoardLiveScroll {
         offset = nextOffset; frame = next
         return true
     }
+
+    @discardableResult
+    func setTarget(_ target: BoardMarkTarget, forMark number: Int) -> Bool {
+        guard let idx = page.markEvidence.firstIndex(where: { $0.number == number }) else { return false }
+        page.markEvidence[idx].target = target
+        return true
+    }
 }
 
 final class BoardDragHandle: NSTextField {

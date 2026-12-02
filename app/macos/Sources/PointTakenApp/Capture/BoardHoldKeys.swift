@@ -68,6 +68,9 @@ final class BoardHoldKeys {
     private var hold: Hold?
     private var onRelease: ((InkTool?) -> Void)?
     private var monitors: [Any] = []
+    private var eventTap: CFMachPort?
+    private var eventTapSource: CFRunLoopSource?
+    private var swallowedKeyCodes: Set<Int64> = []
     private var pending: DispatchWorkItem?
     /// While held: the tool held, and the tool to go back to.
     /// `combo`: held by a hotkey (its own release ends it; modifier changes don't)
@@ -108,17 +111,67 @@ final class BoardHoldKeys {
             HotkeyCenter.shared.rawHandlers[id] = { [weak self] down in self?.combo(tool, down: down) }
             HotkeyCenter.shared.registerRaw(id, code: code, mods: key.carbonMods)
         }
-        if let m = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: { [weak self] e in self?.changed(e.modifierFlags) }) {
-            monitors.append(m)
-        }
         if let m = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { [weak self] _ in
             self?.pending?.cancel(); self?.tapCandidate = nil   // ⌥ with a key is typing, not a tap
         }) {
             monitors.append(m)
         }
-        if let m = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged, handler: { [weak self] e in self?.changed(e.modifierFlags); return e }) {
-            monitors.append(m)
+        if !installModifierTap() {
+            if let m = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: { [weak self] e in self?.changed(e.modifierFlags) }) {
+                monitors.append(m)
+            }
+            if let m = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged, handler: { [weak self] e in self?.changed(e.modifierFlags); return e }) {
+                monitors.append(m)
+            }
         }
+    }
+
+    private func installModifierTap() -> Bool {
+        let mask = CGEventMask(1 << CGEventType.flagsChanged.rawValue)
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: { _, type, event, userInfo in
+                guard let userInfo else { return Unmanaged.passUnretained(event) }
+                let me = Unmanaged<BoardHoldKeys>.fromOpaque(userInfo).takeUnretainedValue()
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    me.swallowedKeyCodes.removeAll()
+                    if let tap = me.eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
+                    return Unmanaged.passUnretained(event)
+                }
+                guard type == .flagsChanged else { return Unmanaged.passUnretained(event) }
+                let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+                let mods = BoardHoldKeys.modifiers(from: event.flags)
+                me.changed(mods)
+                if me.tool(for: mods) != nil {
+                    me.swallowedKeyCodes.insert(keyCode)
+                    return nil
+                }
+                if me.swallowedKeyCodes.remove(keyCode) != nil {
+                    return nil
+                }
+                return Unmanaged.passUnretained(event)
+            },
+            userInfo: refcon
+        ) else { return false }
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        eventTap = tap
+        eventTapSource = source
+        return true
+    }
+
+    private static func modifiers(from flags: CGEventFlags) -> NSEvent.ModifierFlags {
+        var out: NSEvent.ModifierFlags = []
+        if flags.contains(.maskControl) { out.insert(.control) }
+        if flags.contains(.maskAlternate) { out.insert(.option) }
+        if flags.contains(.maskShift) { out.insert(.shift) }
+        if flags.contains(.maskCommand) { out.insert(.command) }
+        return out
     }
 
     func stop() {
@@ -128,6 +181,15 @@ final class BoardHoldKeys {
         }
         monitors.forEach(NSEvent.removeMonitor)
         monitors = []
+        if let source = eventTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            eventTapSource = nil
+        }
+        if let tap = eventTap {
+            CFMachPortInvalidate(tap)
+            eventTap = nil
+        }
+        swallowedKeyCodes.removeAll()
         pending?.cancel(); pending = nil
         waitingForMouseUp?.invalidate(); waitingForMouseUp = nil
         held = nil
