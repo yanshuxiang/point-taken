@@ -14,9 +14,15 @@ public enum BoardFolderExport {
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         let stamp = DateFormatter()
         stamp.locale = Locale(identifier: "en_US_POSIX")
-        stamp.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        stamp.dateFormat = "MMdd-HHmmss.SS"
+        let baseName = stamp.string(from: Date())
+        var destination = root.appendingPathComponent(baseName)
+        var suffix = 2
+        while fm.fileExists(atPath: destination.path) {
+            destination = root.appendingPathComponent("\(baseName)-\(suffix)")
+            suffix += 1
+        }
         let id = UUID().uuidString
-        let destination = root.appendingPathComponent(stamp.string(from: Date()) + " " + id)
         let staging = root.appendingPathComponent(".preparing-" + id)
         try fm.createDirectory(at: staging, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: staging) }
@@ -35,9 +41,8 @@ public enum BoardFolderExport {
                 exported[p].images[i] = destination.appendingPathComponent(name)
             }
         }
-        let intro = "图片已保存为本地文件，请读取下列完整路径对应的图片，结合转写与标记理解反馈。需要接收端能够访问这台电脑的文件。"
-        let text = intro + "\n\n" + BoardReadableExport.text(pages: exported, transcript: transcript,
-                                                            evidence: evidence, terminal: true)
+        let text = BoardReadableExport.text(pages: exported, transcript: transcript,
+                                            evidence: evidence, terminal: true)
         try text.write(to: staging.appendingPathComponent("说明.md"), atomically: true, encoding: .utf8)
         // Publish only after every image and the matching explanation have been written.
         try fm.moveItem(at: staging, to: destination)

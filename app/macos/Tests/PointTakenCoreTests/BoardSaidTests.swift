@@ -86,4 +86,40 @@ final class BoardSaidTests: XCTestCase {
         let said = dogfood.said(about: [mark(2, 14.6, 15.7)], onPage: ["p2"])
         XCTAssertFalse(texts(said, 2).contains("不对，是换成圆形。"))
     }
+
+    func testReadableExportIncludesTargetColumnWhenPresent() {
+        let target = BoardMarkTarget(
+            app: "Safari",
+            window: "Dashboard",
+            role: "AXButton",
+            title: "Save",
+            identifier: "save-btn",
+            url: "https://example.com/settings?tab=1"
+        )
+        let multi = BoardMarkTarget(
+            app: "Safari",
+            window: "Other",
+            items: ["Button · 「确认」", "TextField · 「搜索」"]
+        )
+        let m1 = BoardMarkEvidence(
+            number: 1,
+            start: .init(elapsed: 1, audio: 1),
+            end: .init(elapsed: 2, audio: 2),
+            target: target
+        )
+        let m2 = BoardMarkEvidence(
+            number: 2,
+            start: .init(elapsed: 3, audio: 3),
+            end: .init(elapsed: 4, audio: 4),
+            target: multi
+        )
+        let page = BoardReadablePage(images: [URL(fileURLWithPath: "/tmp/001.png")], contextIDs: ["p"], marks: [m1, m2])
+        var ev = BoardEvidence()
+        ev.visits = [BoardVisit(pageID: "p", app: "Safari", title: "Dashboard", start: .init(elapsed: 0, audio: 0), end: .init(elapsed: 5, audio: 5))]
+        let out = BoardReadableExport.text(pages: [page], transcript: "", evidence: ev)
+        XCTAssertTrue(out.contains("| 标记 | 界面元素 | 说明 / 语音 |"))
+        XCTAssertTrue(out.contains("Button · 「Save」 · #save-btn · https://example.com/settings"))
+        XCTAssertFalse(out.contains("Button · 「Save」 · #save-btn · Safari / Dashboard"))
+        XCTAssertTrue(out.contains("Button · 「确认」；TextField · 「搜索」 · Safari / Other"))
+    }
 }

@@ -7,6 +7,61 @@ public struct BoardMoment: Codable, Equatable {
     public init(elapsed: Double, audio: Double? = nil) { self.elapsed = elapsed; self.audio = audio }
 }
 
+public struct BoardMarkTarget: Codable, Equatable {
+    public var app: String?
+    public var window: String?
+    public var role: String?
+    public var title: String?
+    public var identifier: String?
+    public var value: String?
+    public var url: String?
+    /// When a larger box/circle covers multiple UI elements, holds their compact summaries in order.
+    public var items: [String]?
+
+    public init(app: String? = nil, window: String? = nil, role: String? = nil, title: String? = nil,
+                identifier: String? = nil, value: String? = nil, url: String? = nil, items: [String]? = nil) {
+        self.app = app; self.window = window; self.role = role; self.title = title
+        self.identifier = identifier; self.value = value; self.url = url; self.items = items
+    }
+
+    /// Compact one-line summary for Markdown export.
+    public var summary: String { summary() }
+
+    public func summary(omittingApp pageApp: String? = nil, omittingWindow pageWindow: String? = nil) -> String {
+        var parts: [String] = []
+        if let items, !items.isEmpty {
+            parts.append(items.joined(separator: "；"))
+        } else {
+            if let role, !role.isEmpty {
+                let shortRole = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+                parts.append(shortRole)
+            }
+            if let title, !title.isEmpty { parts.append("「\(Self.clip(title, 40))」") }
+            else if let value, !value.isEmpty { parts.append("「\(Self.clip(value, 40))」") }
+            if let identifier, !identifier.isEmpty { parts.append("#\(Self.clip(identifier, 32))") }
+        }
+        let sameContext = (pageApp != nil && pageApp == app) && (pageWindow == nil || pageWindow == window)
+        if !sameContext, let app, !app.isEmpty {
+            let win = window.flatMap { $0.isEmpty ? nil : Self.clip($0, 32) }
+            parts.append(win.map { "\(app) / \($0)" } ?? app)
+        }
+        if let url, !url.isEmpty { parts.append(Self.clipURL(url, 60)) }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func clipURL(_ raw: String, _ limit: Int) -> String {
+        let base = raw.split(separator: "?", maxSplits: 1).first.map(String.init) ?? raw
+        return clip(base, limit)
+    }
+
+    private static func clip(_ text: String, _ limit: Int) -> String {
+        let oneLine = text.replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard oneLine.count > limit else { return oneLine }
+        return String(oneLine.prefix(limit)) + "…"
+    }
+}
+
 public struct BoardMarkEvidence: Codable, Equatable {
     public var number: Int
     public var start: BoardMoment?
@@ -15,8 +70,12 @@ public struct BoardMarkEvidence: Codable, Equatable {
     public var note: String?
     /// drawn in the review window after recording (so it has no recording time by design, not by loss)
     public var added: Bool?
-    public init(number: Int, start: BoardMoment? = nil, end: BoardMoment? = nil, note: String? = nil, added: Bool? = nil) {
+    /// accessibility metadata captured under the mark at draw time
+    public var target: BoardMarkTarget?
+    public init(number: Int, start: BoardMoment? = nil, end: BoardMoment? = nil, note: String? = nil,
+                added: Bool? = nil, target: BoardMarkTarget? = nil) {
         self.number = number; self.start = start; self.end = end; self.note = note; self.added = added
+        self.target = target
     }
     /// the written note, trimmed; nil when there is none
     public var writtenNote: String? {
